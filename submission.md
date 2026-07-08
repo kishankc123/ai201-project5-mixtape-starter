@@ -1,0 +1,67 @@
+# Project 5 — Mixtape Bug Hunt — Submission
+
+**Author:** kishan
+**Branch:** `bugfix/mixtape`
+**Bugs fixed:** all 5 (Issues #1–#5), plus a regression test.
+
+---
+
+## AI Usage
+
+I used Claude Code (Opus 4.8) as a navigation and verification partner throughout this project. Concretely:
+
+- **Codebase orientation.** I had the AI read every file in `models.py`, `routes/`, and `services/` and summarize each module's responsibility, then trace two call chains (rate-a-song and view-a-playlist) from route → service → model. This produced the first draft of the codebase map below, which I then verified by reading the files myself.
+- **Reproduction.** Rather than firing HTTP requests, I isolated each service function in a throwaway Python script against an in-memory SQLite DB and called it with controlled inputs. This is how I confirmed every bug before touching code. The AI helped me write these small reproduction harnesses quickly.
+- **A place the AI's first instinct was wrong.** For Issue #3 (duplicate search results), the obvious read of the code — an `outerjoin` on `song_tags` fans a 3-tag song into 3 rows — is correct at the SQL level, and I proved it (a raw `query(Song.id).outerjoin(...)` returns 3 rows for a 3-tag song). But when I actually ran `search_songs()` on this repo's SQLAlchemy (2.0.51), the duplicates did **not** appear in the returned list, and the existing `test_search_no_duplicates_multi_tag_song` test *passes* unmodified. The reason is that SQLAlchemy 2.0's ORM de-duplicates full-entity rows by primary key for `Query.all()`. So the "bug" is real in the code and in the reporter's environment, but masked in this version. I only caught this because I ran the code instead of trusting the static reading. I documented this honestly in the Issue #3 entry.
+- **Date/time semantics.** I asked the AI to confirm the difference between `datetime.weekday()` (Mon=0 … Sun=6) and `isoweekday()` (Mon=1 … Sun=7) after I had already narrowed Issue #1 to the `today.weekday() != 6` comparison. I verified the returned values myself in a REPL.
+
+Everything the AI surfaced I confirmed by reading the code and running it. The AI was most useful for fast orientation and for scaffolding reproduction scripts; the diagnoses were confirmed by execution, not taken on faith.
+
+---
+
+## Codebase Map
+
+### Main files and their roles
+
+- **`app.py`** — Flask application factory (`create_app`). Creates the single `SQLAlchemy` instance `db`, configures the SQLite database URI, registers the four blueprints under URL prefixes (`/songs`, `/playlists`, `/users`, `/feed`), and calls `db.create_all()`. The app must be started via `FLASK_APP=app:create_app flask run` — running `python app.py` double-imports and breaks SQLAlchemy.
+
+- **`models.py`** — Defines all SQLAlchemy models and association tables:
+  - **Models:** `User`, `Tag`, `Song`, `ListeningEvent`, `Rating`, `Playlist`, `Notification`.
+  - **Association tables:** `friendships` (symmetric self-referential many-to-many on `User`), `song_tags` (Song ↔ Tag), and `playlist_entries` (Playlist ↔ Song **with extra columns** `position`, `added_by`, `added_at`). `playlist_entries` is the key one: songs in a playlist have an explicit integer `position`, not just insertion order.
+  - Notable: a rating is its own `Rating` model (not a column on `Song`), with a `UniqueConstraint(user_id, song_id)` so a user has at most one rating per song. `User` carries denormalized streak state directly: `listening_streak` and `last_listened_at`.
+
+- **`routes/`** — Thin HTTP layer. Each route parses input, calls exactly one service function, and formats the JSON response. It contains no business logic. Files: `songs.py` (search, get, rate, listen), `playlists.py` (create, get, list songs, add song), `users.py` (profile, streak, notifications), `feed.py` (listening-now, activity).
+
+- **`services/`** — All business logic:
+  - `streak_service.py` — records listening events and updates `listening_streak` based on the gap since `last_listened_at`.
+  - `feed_service.py` — "Friends Listening Now" (recent, time-filtered) and general activity feed (last N events).
+  - `search_service.py` — case-insensitive song search over title/artist.
+  - `notification_service.py` — creates/reads notifications; also owns `add_to_playlist` and `rate_song`.
+  - `playlist_service.py` — playlist creation and ordered song retrieval.
+
+- **`seed_data.py`** — Drops and recreates the DB, then inserts 5 users with friendships, 25 songs (deliberately with 0, 1, and 3+ tags to exercise the search bug), 3 playlists, listening events both recent and old, streak state, and one working `song_added_to_playlist` notification (so the correct notification pattern is visible when investigating Issue #4).
+
+- **`tests/`** — pytest suites for streaks, search, and playlists. Several tests are written to *expect the fixed behavior* and fail against the buggy code (e.g. `test_streak_increments_on_sunday`, `test_playlist_returns_all_songs`).
+
+### Data flow — rating a song (and why Issue #4 lives here)
+
+1. Client sends `POST /songs/<song_id>/rate` with `{user_id, score}`.
+2. `routes/songs.py::rate()` parses the body, validates presence of `user_id`/`score`, and calls `notification_service.rate_song(user_id, song_id, score)`.
+3. `rate_song()` validates the score range, loads the `Song` and rating `User`, then upserts a `Rating` row (respecting the one-rating-per-user-per-song constraint) and commits.
+4. **This is the whole flow** — and that's the bug: unlike its sibling `add_to_playlist()` (which, after mutating data, calls `create_notification(...)` for `song.shared_by`), `rate_song()` never creates a notification. The route returns the rating, the rating is persisted, but the sharer is never told.
+
+### Data flow — viewing a playlist's songs (Issue #5)
+
+`GET /playlists/<id>/songs` → `routes/playlists.py::get_songs()` → `playlist_service.get_playlist_songs(id)`. That function joins `Song` to `playlist_entries`, filters by playlist, orders by `position` ascending, then returns `to_dict()` for each. The bug is in the final slice.
+
+### Patterns I noticed
+
+- **Route → single service call → model.** Every route delegates immediately; all logic is in `services/`. When an endpoint misbehaves, the fix is almost always in the service, not the route (the README says as much).
+- **Timezone handling is defensive but inconsistent.** `streak_service` re-attaches `timezone.utc` to naive `last_listened_at` values before comparing, because SQLite round-trips datetimes as naive. Any datetime comparison in this codebase has to account for that.
+- **Denormalized state on `User`.** Streaks are stored on the user row and updated imperatively, rather than derived from `ListeningEvent` rows. That's why a single mishandled update permanently corrupts the streak (Issue #1).
+
+---
+
+## Root Cause Analysis Entries
+
+<!-- RCA entries are appended below as each bug is fixed. -->
