@@ -88,4 +88,16 @@ Everything the AI surfaced I confirmed by reading the code and running it. The A
 
 ---
 
+### Issue #4 — Notified when a friend adds my song to a playlist, but not when they rate it
+
+**How I reproduced it.** I created a sharer and a rater, had the rater call `rate_song(rater_id, song_id, 5)`, then fetched the sharer's notifications with `get_notifications(sharer_id)`. The result was an empty list — 0 notifications — even though the `Rating` row was persisted (the score shows on the song). For contrast, `add_to_playlist()` on the same song produced a notification. This matches aaliya's report: the rating saves, but no notification ever appears.
+
+**How I found the root cause.** The report itself pointed at the pattern: the playlist-add notification works, the rating one doesn't. Both live in `services/notification_service.py`, so I compared the two functions line by line. `add_to_playlist()` ends with `if song.shared_by != added_by_user_id: create_notification(...)`. `rate_song()` upserts the `Rating`, commits, and returns — with **no** `create_notification` call anywhere. The confidence moment was confirming there was no notification code path in `rate_song()` at all; the omission was structural, not a wrong argument or a typo.
+
+**The root cause.** `rate_song()` was never wired to create a notification. It persisted the rating and returned, so the sharer was never informed. This is an architectural gap (a missing step), exactly as the brief's hint warned — the working `add_to_playlist()` was the template that `rate_song()` failed to follow.
+
+**My fix and side-effect check.** After the commit that saves the rating, I added a `create_notification(...)` call mirroring `add_to_playlist()`: it notifies `song.shared_by` with type `song_rated`, guarded by `if song.shared_by != user_id` so rating your own song doesn't notify you. I verified: (a) a friend's rating now produces exactly one `song_rated` notification with a sensible body, (b) a self-rating produces none, and (c) the existing playlist-add notification still works and its body is unchanged. The rating upsert itself (including re-rating, which reuses the same `Rating` row) is untouched — the notification fires on both new and updated ratings, which is the desired "someone rated my song" semantics.
+
+---
+
 <!-- RCA entries are appended below as each bug is fixed. -->
