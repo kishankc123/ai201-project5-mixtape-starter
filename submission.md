@@ -64,4 +64,16 @@ Everything the AI surfaced I confirmed by reading the code and running it. The A
 
 ## Root Cause Analysis Entries
 
+### Issue #1 — My listening streak keeps resetting
+
+**How I reproduced it.** I isolated `update_listening_streak()` in a Python shell and called it twice with fixed datetimes: a Saturday (`2024-06-15`, `weekday()==5`) then the following Sunday (`2024-06-16`, `weekday()==6`). After Saturday the streak was 1; after Sunday it was still 1 instead of 2. The repo's own `test_streak_increments_on_sunday` reproduces this exactly and fails against the buggy code (`assert 1 == 2`). Every non-Sunday day pair increments correctly, so the failure is Sunday-specific — matching kenji's report that it only ever happened on a Sunday.
+
+**How I found the root cause.** The symptom is a streak reset, so I went straight to `services/streak_service.py`. `record_listening_event()` delegates to `update_listening_streak()`, so I read that function top-down. The `days_since_last == 0` (same day) and `else` (reset) branches were fine. The suspicious line was the middle branch: `elif days_since_last == 1 and today.weekday() != 6`. The moment I was confident was when I checked what `weekday()` returns: Python's `datetime.weekday()` is Monday=0 … **Sunday=6**. So the extra `and today.weekday() != 6` clause silently excludes Sundays from the "consecutive day" branch.
+
+**The root cause.** The consecutive-day increment was gated on `today.weekday() != 6`. `weekday()` returns 6 for Sunday, so on any Sunday the condition `days_since_last == 1 and today.weekday() != 6` evaluates `True and False` → `False`, and execution falls through to the `else` branch that resets the streak to 1. A user who listened Saturday and again Sunday was treated as if they'd skipped a day, wiping the streak. There was no legitimate reason for a weekday check at all — a consecutive calendar day is consecutive regardless of which day of the week it is.
+
+**My fix and side-effect check.** I removed the `and today.weekday() != 6` clause so the branch is simply `elif days_since_last == 1:`. I re-ran the full streak suite (5 tests): new-user start at 1, increment on consecutive day, no double-count on same day, reset after a skipped day, and increment on Sunday all pass. I specifically checked both sides of the boundary — a skipped day (`days_since_last >= 2`) still correctly resets, so removing the clause didn't weaken the reset logic.
+
+---
+
 <!-- RCA entries are appended below as each bug is fixed. -->
