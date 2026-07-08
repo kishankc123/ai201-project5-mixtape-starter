@@ -124,4 +124,25 @@ Everything the AI surfaced I confirmed by reading the code and running it. The A
 
 ---
 
-<!-- RCA entries are appended below as each bug is fixed. -->
+## Regression Tests (stretch)
+
+Issues #1, #3, and #5 already had tests in the repo that fail against the buggy code and pass after the fix (`test_streak_increments_on_sunday`, `test_search_no_duplicates_multi_tag_song`, `test_playlist_returns_all_songs`). Issues #2 and #4 had **no** test coverage, so I added two new suites:
+
+- **`tests/test_notifications.py`** — for Issue #4. `test_rating_notifies_sharer` asserts that rating a shared song creates exactly one `song_rated` notification for the sharer. Against the original code it fails with `assert 0 == 1` (no notification was ever created). `test_rating_own_song_does_not_notify` guards the self-rating edge case my fix handles.
+- **`tests/test_feed.py`** — for Issue #2. `test_yesterday_evening_listen_excluded` seeds a listen one hour before midnight today (i.e. late yesterday) and asserts the friend does **not** appear. Against the original rolling-24h window it fails; with the calendar-day cutoff it passes. `test_todays_listen_included` confirms an earlier-today listen still appears, covering the other side of the boundary. Both are written to be independent of the wall-clock time the suite runs at.
+
+I verified each new failing test against the pre-fix code by temporarily restoring the original service files from git history and running the suite — `test_yesterday_evening_listen_excluded` and `test_rating_notifies_sharer` both fail on the buggy versions and pass on the fixed ones. Full suite: **17 passed**.
+
+---
+
+## Summary
+
+| # | Issue | Fix | Commit |
+|---|-------|-----|--------|
+| 1 | Streak resets on Sunday | Removed `today.weekday() != 6` guard on the consecutive-day branch | `fix: increment listening streak on Sundays…` |
+| 2 | Feed shows yesterday | Rolling 24h window → start-of-calendar-day cutoff | `fix: scope Friends Listening Now to the current calendar day` |
+| 3 | Duplicate search results | Removed the pointless `song_tags` outer join | `fix: drop pointless song_tags join…` |
+| 4 | No rating notification | Added `create_notification` for the sharer in `rate_song` | `fix: create a notification when a song is rated` |
+| 5 | Last playlist song missing | `songs[:-1]` → `songs` | `fix: return all playlist songs…` |
+
+All five issues fixed; each fix is its own commit on `bugfix/mixtape` with a `fix:` conventional message. Two new regression suites added.
