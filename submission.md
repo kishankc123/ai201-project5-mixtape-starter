@@ -112,4 +112,16 @@ Everything the AI surfaced I confirmed by reading the code and running it. The A
 
 ---
 
+### Issue #3 — The same song keeps showing up twice (or three times) in search
+
+**How I reproduced it.** This one has a wrinkle worth being honest about. `search_songs()` builds its query with `.outerjoin(song_tags, ...)`. A song with 3 tags produces 3 joined rows, a song with 1 tag produces 1, a song with 0 tags produces 1 — which exactly matches simone's report that *some* songs triplicate while others appear once. I proved the fan-out at the SQL level: `db.session.query(Song.id).outerjoin(song_tags, ...).filter(title ilike '%Anthem%').all()` returns **3 rows** for the 3-tag song "Crown Heights Anthem." **However**, when I called `search_songs()` itself on this repo's SQLAlchemy (2.0.51), the returned list contained the song only **once**, and the repo's `test_search_no_duplicates_multi_tag_song` passes unmodified. The reason: SQLAlchemy 2.0's ORM de-duplicates full-entity rows by primary key for `Query.all()`, so the duplicate rows are collapsed before they reach `to_dict()`. So the defect is genuinely present in the query (and would surface in the reporter's environment, or the moment the query selected columns/rows instead of a full ORM entity), but is masked in this specific version. I chose to fix it anyway because the query is incorrect and the masking is an implementation detail I don't want the search to depend on.
+
+**How I found the root cause.** `GET /songs/search` → `search_service.search_songs()`. Reading the query, the `outerjoin(song_tags)` immediately stood out because nothing downstream uses the join — the filter only touches `Song.title`/`Song.artist`, and tag names are loaded separately by `Song.to_dict()` through the `Song.tags` relationship (`lazy="subquery"`). A join that contributes nothing to the filter but multiplies rows by the number of related tags is the classic cause of "duplicated exactly N times, where N = number of tags."
+
+**The root cause.** The query joined `Song` to the `song_tags` association table for no reason. An outer join against a one-to-many produces one row per related child, so a song with 3 tags yields 3 identical `Song` rows. That is the mechanism behind "appears three times." (In SQLAlchemy 2.0 the ORM happens to uniquify entities on `.all()`, which is why the visible symptom is version-dependent — but the query is still wrong.)
+
+**My fix and side-effect check.** I removed the `.outerjoin(song_tags, ...)` entirely (and the now-unused `Tag`/`song_tags` imports), leaving a plain filtered query over `Song`. I verified: the SQL now returns exactly 1 row for the 3-tag song; `search_songs()` returns each match once; and — the key regression check — each result's `tags` list is still fully populated (`['rap', 'hip-hop', 'boom bap']`), because tags were never coming from the join in the first place; they come from `Song.to_dict()`'s relationship load. All five search tests (including the 0-tag, 1-tag, multi-tag, and no-match cases) pass.
+
+---
+
 <!-- RCA entries are appended below as each bug is fixed. -->
