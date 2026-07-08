@@ -146,3 +146,5 @@ I verified each new failing test against the pre-fix code by temporarily restori
 | 5 | Last playlist song missing | `songs[:-1]` → `songs` | `fix: return all playlist songs…` |
 
 All five issues fixed; each fix is its own commit on `bugfix/mixtape` with a `fix:` conventional message. Two new regression suites added.
+
+The screenshot is added in the root as Git log.png.
