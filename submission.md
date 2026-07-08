@@ -76,4 +76,16 @@ Everything the AI surfaced I confirmed by reading the code and running it. The A
 
 ---
 
+### Issue #5 — The last song in a playlist never shows up
+
+**How I reproduced it.** I called `get_playlist_songs()` on a playlist seeded with 5 songs (positions 1–5). It returned 4 songs — `Track 1`…`Track 4`, with `Track 5` (the highest position, i.e. most recently added) missing. Adding a 6th song and re-fetching returned 5 songs, now missing `Track 6`. This matches darius's report precisely: the playlist always hides exactly the most recently added song, and adding another "frees" the previous one. The repo's `test_playlist_returns_all_songs` (expects 5, got 4) fails against the buggy code.
+
+**How I found the root cause.** `GET /playlists/<id>/songs` → `routes/playlists.py::get_songs()` → `playlist_service.get_playlist_songs()`. The query itself was correct: it joins `Song` to `playlist_entries`, filters by `playlist_id`, and orders by `position` ascending. I read the query, confirmed it returned all rows, then looked at the single return statement. The confidence moment was seeing the slice: `return [song.to_dict() for song in songs[:-1]]`. The docstring even says "This function returns all songs" — but `[:-1]` drops the last element.
+
+**The root cause.** The list comprehension iterated over `songs[:-1]` instead of `songs`. `[:-1]` returns every element except the last. Because the query orders by `position` ascending, "the last element" is always the highest-position entry — which is the most recently added song. So the newest song was silently truncated on every fetch. This wasn't an off-by-one in a loop bound or a boundary comparison; it was a stray slice on the return value.
+
+**My fix and side-effect check.** I changed `songs[:-1]` to `songs`. I re-ran the playlist suite (3 tests): all songs returned (count == 5), correct position ordering (`Track 1`…`Track 5`), and — importantly for the boundary — an empty playlist still returns `[]` without error (`songs[:-1]` on an empty list was `[]`, and `songs` on an empty list is also `[]`, so the empty case was never affected either way). Ordering is preserved because I only removed the truncation, not the `order_by`.
+
+---
+
 <!-- RCA entries are appended below as each bug is fixed. -->
