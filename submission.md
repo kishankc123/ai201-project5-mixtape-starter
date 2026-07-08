@@ -100,4 +100,16 @@ Everything the AI surfaced I confirmed by reading the code and running it. The A
 
 ---
 
+### Issue #2 — Friends Listening Now shows people from yesterday
+
+**How I reproduced it.** I seeded a friend (darius) with a single listening event roughly 10 hours in the past — i.e. late the previous evening — and called `get_friends_listening_now()` "the next morning." darius appeared in the feed even though his listen was the night before. I then re-ran it with one friend who listened just before midnight yesterday and another who listened earlier today: the buggy code showed both. This matches nova's report that yesterday-evening listens linger until the same clock time the next day.
+
+**How I found the root cause.** `GET /feed/<id>/listening-now` → `feed_service.get_friends_listening_now()`. At the top of the module I saw `RECENT_THRESHOLD = timedelta(hours=24)` and, in the function, `cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD`. The confidence moment was realizing this is a **rolling** 24-hour window, not a calendar-day window: at 9am, `cutoff` is 9am *yesterday*, so an 11pm-yesterday listen (14 hours old) is still "recent." That's precisely the "hangs around until the same time the next day" symptom — a listen drops off exactly 24 hours after it happened, not at midnight.
+
+**The root cause.** "Listening now / today" was implemented as "within the last 24 hours." A rolling 24h window and a calendar day are different: the rolling window includes part of yesterday whenever the current time is after midnight. Anything played late yesterday evening stays in the window through the corresponding time today.
+
+**My fix and side-effect check.** I removed `RECENT_THRESHOLD` and set the cutoff to the start of the current UTC calendar day: `cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)`. I verified both sides of the midnight boundary: a listen just before midnight yesterday is now excluded, while a listen earlier the same morning is still included. I confirmed `get_activity_feed()` (the other function in the file) is unaffected — it deliberately does not filter by recency and doesn't use the threshold, so removing the constant doesn't touch it. I also removed the now-unused `timedelta` import. Note: the boundary is UTC, consistent with how the rest of the app stores and compares datetimes.
+
+---
+
 <!-- RCA entries are appended below as each bug is fixed. -->
